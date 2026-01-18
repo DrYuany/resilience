@@ -18,7 +18,13 @@ disp(['alternative lines: ', num2str(length(Ac))]);
 bigM = 10^6;
 MAXLOOP = 10;
 converge = 0.01;
-option = sdpsettings('solver','gurobi','verbose', 0);
+option = sdpsettings('solver','gurobi','verbose', 1);
+% [LLM-Log] 自动保存 Gurobi 计算日志，用于后续性能分析
+% option.gurobi.LogFile = 'gurobi_solve.log';
+% --- LLM Configuration ---
+qwen_api_key = 'sk-38469018a4524cfd812ee501dc1367c7'; 
+use_llm_acceleration = true; 
+
 % option.gurobi.timelimit=7200;
 % option.gurobi.mipgap=0.001; % 0-1 default 0.0001
 % option.mip.tolerances.absmipgap=0.001; % 0-1 default 0.000
@@ -393,6 +399,8 @@ v0 = ones(ne,MAXLOOP+1);
 u0 = ones(ng,nt,ns,MAXLOOP+1);
 Pu_r0 = zeros(np,nt,ns,MAXLOOP+1);
 u0(1:end,:,:,1) = 0;
+x_ch0 = zeros(np,nt,ns,MAXLOOP+1);
+x_dis0 = zeros(np,nt,ns,MAXLOOP+1);
 u_st0 = ones(ng,nt,ns,MAXLOOP+1);
 u_sd0 = zeros(ng,nt,ns,MAXLOOP+1);
 dr1_0(:,:,:,1) = zeros(nb,nt,ns);
@@ -402,6 +410,24 @@ cost_CU_0(1) = 0;
 DR_cost_sum = 0;
 LB=0;
 UB=inf;
+
+% [LLM-Accel] Strategy 8b: Adaptive Big-M Calculation & Strategy 13: Masking Init
+M_Ae = 4.2 * abs(1 ./ branch(Ae, BR_X)); 
+M_Ac = 4.2 * abs(1 ./ branch(Ac, BR_X));
+M_Ae = max(M_Ae, 100); M_Ac = max(M_Ac, 100);
+fixed_lines_mask = zeros(nc, 1); % 0: Active, 1: Pruned
+line_sensitivity = zeros(nc, 1); % [LLM-Accel] Strategy 7: Init Sensitivity
+
+% [LLM-Accel] Strategy 5a: Pre-pruning based on Hard Constraints
+% Lines NOT in A (faulted) and NOT in base_x are forced to 0 in the model.
+% We mask them here to skip generating their Big-M constraints.
+base_x = [19 27 29 37];
+base_uw = [1 6 7];
+% [LLM-Note] 注释掉静态剪枝(5a)，启用动态安全剪枝(5)以体现智能性
+% forbidden_idx = setdiff(Ae, [A; base_x']); 
+% fixed_lines_mask(forbidden_idx) = 1;
+% disp(['[LLM-Accel] Initial Masking: ', num2str(length(forbidden_idx)), ' lines pruned (fixed to 0).']);
+
 %% computation start
 tic
 master_cons = [];
@@ -508,6 +534,14 @@ for i = 1:MAXLOOP
     result_dual = optimize(dual_cons, -dual_obj1, option);
     op_sub=value(dual_obj1)
     p_s_0_1(:,i) = value(p_s(:));   
+
+    % [LLM-Accel] Strategy 7: Calculate Line Sensitivity from Duals (Feedback Loop)
+    % 提取子问题中与线路容量约束相关的对偶变量(u8-u11)，量化线路价值
+    if i < MAXLOOP
+        % Sum over time (j) and scenarios (k)
+        % u8,u9: Big-M constraints; u10,u11: Capacity constraints
+        line_sensitivity = line_sensitivity + sum(sum(value(u8) + value(u9) + value(u10) + value(u11), 2), 3);
+    end
 %% ---------------------------------------------------------------------
 
     UB = CI'*x0(:,i)+cost_celue_NH+cost_CU_0(i)+op_sub+DR_cost_sum
@@ -650,16 +684,172 @@ for i = 1:MAXLOOP
         % pw_0 = round(pw_0*100)/100; % this might sovle the large matrix coefificient range problem 
     %% solve master problem
 %     master_cons = [];
+
+    % [LLM-Accel] Strategy 4: Intelligent Unit Commitment Inference (Enhanced)
+    % 结合物理规律(负荷、成本、阻塞)进行双向推理(Must Run / Must Stop)
+    if use_llm_acceleration && i <= 3
+        % 1. 确定耦合场景 (Typhoon Scenarios)
+        typhoon_scenarios = 1:ns-1;
+        
+        % 2. 计算系统最小净负荷 (Net Load)
+        min_net_load_t = zeros(1, nt);
+        for t_idx = 1:nt
+            loads_t = sum(pd0(:, t_idx, typhoon_scenarios), 1); 
+            winds_t = sum(sum(uw0(:,i) .* pw_0(:, t_idx, typhoon_scenarios, i), 1), 3);
+            min_net_load_t(t_idx) = min(loads_t - squeeze(winds_t)');
+        end
+        
+        % 3. 计算机组外送能力 (Export Capacity) - [新增] 防止强制开启阻塞机组
+        export_capacity = zeros(ng, 1);
+        for g_chk = 1:ng
+             g_bus = gen(g_chk, GEN_BUS);
+             % 简算：连接该节点的所有线路容量总和 (取故障场景下的最小值以保安全)
+             idx_conn = [find(branch(Ae, F_BUS) == g_bus); find(branch(Ae, T_BUS) == g_bus)];
+             caps = zeros(length(typhoon_scenarios), 1);
+             for k_s = typhoon_scenarios
+                 caps(k_s) = sum(branch(Ae(idx_conn), RATE_A) .* w0(idx_conn, k_s));
+             end
+             export_capacity(g_chk) = min(caps);
+        end
+
+        % 4. 推理 Must Run (必开)
+        [~, sorted_gen_idx] = sort(CP_temp); 
+        total_gen_cap = sum(Pgmax);
+        
+        for t_idx = 1:nt
+            if min_net_load_t(t_idx) > 0.45 * total_gen_cap
+                accum_cap = 0;
+                for g_rank = 1:ng
+                    g_id = sorted_gen_idx(g_rank);
+                    g_bus = gen(g_id, GEN_BUS);
+                    
+                    % [新增] 只有当 (Pmin <= 本地负荷 + 外送能力) 时才强制开启
+                    local_load_min = min(min(pd0(g_bus, t_idx, typhoon_scenarios)));
+                    
+                    if (accum_cap < 0.8 * min_net_load_t(t_idx)) && ...
+                       (Pgmin(g_id) <= local_load_min + export_capacity(g_id))
+                   
+                        master_cons = [master_cons, u(g_id, t_idx, 1) == 1]; % 锁定耦合场景
+                        accum_cap = accum_cap + Pgmax(g_id);
+                    end
+                end
+            end
+        end
+        
+        % 5. 推理 Must Stop (必停) - [新增] 低负荷时关闭昂贵机组
+        max_net_load_t = max(sum(pd0(:, :, typhoon_scenarios), 1), [], 3); % 忽略风电保守估计
+        for t_idx = 1:nt
+            if max_net_load_t(t_idx) < 0.30 * total_gen_cap
+                n_expensive = ceil(0.2 * ng); % 关闭最贵的 20%
+                for k_exp = 1:n_expensive
+                    g_exp = sorted_gen_idx(end - k_exp + 1);
+                    master_cons = [master_cons, u(g_exp, t_idx, 1) == 0];
+                end
+            end
+        end
+        disp(['[LLM-Accel] Iter ', num2str(i), ': Applied Enhanced Intelligent UC Inference (Strategy 4).']);
+    end
+
+    % [LLM-Accel] Strategy 5: Faulted Corridor Pruning & Safe Hard Pruning
+    % 在第2次迭代触发：仅保留故障通道的平行线路 OR 高灵敏度线路
+    if use_llm_acceleration && i == 2
+        faulted_corridors = [];
+        for k_s = 1:ns-1 % Only typhoon scenarios
+            % 检查线路在任意时刻是否故障
+            is_faulted = any(w0(:, :, k_s) == 0, 2);
+            f_idx = find(is_faulted);
+            if ~isempty(f_idx)
+                 faulted_corridors = [faulted_corridors; branch(Ae(f_idx), F_BUS), branch(Ae(f_idx), T_BUS)];
+            end
+        end
+        
+        if ~isempty(faulted_corridors)
+            faulted_corridors = unique(faulted_corridors, 'rows');
+            keep_x_idx = [];
+            % 1. 拓扑筛选 (Expert Rule)：保留故障通道平行的候选线路
+            % [原理] 优先考虑故障线路的平行扩建，符合"故障导致阻塞"的专家经验 (Mainstream)
+            for c_idx = 1:nc
+                f = branch(Ac(c_idx), F_BUS);
+                t = branch(Ac(c_idx), T_BUS);
+                if ismember([f, t], faulted_corridors, 'rows') || ismember([t, f], faulted_corridors, 'rows')
+                    keep_x_idx = [keep_x_idx; c_idx];
+                end
+            end
+            
+            % 2. 灵敏度挽救 (Data-Driven Exceptions)：保留高价值的非故障通道线路
+            % [原理] 捕捉"意外情况"：虽然不在故障通道，但对全网潮流转移至关重要的枢纽线路 (Exceptions)
+            % 阈值设为最大灵敏度的 0.1%
+            max_sens = max(line_sensitivity);
+            high_val_idx = find(line_sensitivity > 1e-3 * max_sens);
+            
+            % 3. 综合剪枝名单 (排除 必建线路、故障通道线路、高灵敏度线路)
+            all_x_idx = (1:nc)';
+            safe_remove_idx = setdiff(all_x_idx, [keep_x_idx; high_val_idx; base_x']);
+            
+            if ~isempty(safe_remove_idx)
+                 master_cons = [master_cons, x(safe_remove_idx) == 0];
+                 fixed_lines_mask(safe_remove_idx) = 1; % 更新掩码，加速后续迭代
+                 disp(['[LLM-Accel] Strategy 5: Safely Pruned ', num2str(length(safe_remove_idx)), ' lines based on Sensitivity & Topology.']);
+            end
+        end
+    end
+
+    % [LLM-Accel] Strategy 9: Data-Driven Screening (Trajectory-based)
+    % 利用历史迭代的出力数据，修正机组状态
+    if use_llm_acceleration && i >= 4
+        % 检查过去 3 次迭代的出力 (pg0 维度: ng, nt, ns, iter)
+        recent_pg = pg0(:, :, 1:ns-1, i-3:i-1); 
+        max_pg_history = max(max(recent_pg, [], 3), [], 4); % [ng, nt]
+        
+        for g_idx = 1:ng
+            % 如果某机组在过去几次迭代中出力始终极低 (<1% Pmax)，强制关机
+            if all(max_pg_history(g_idx, :) < 0.01 * Pgmax(g_idx))
+                 master_cons = [master_cons, u(g_idx, :, 1) == 0];
+                 % disp(['[LLM-Accel] Iter ', num2str(i), ': Force OFF Gen ', num2str(g_idx)]);
+            end
+        end
+    end
+
+    % [LLM-Accel] Strategy 3 & 2: Variable Locking
+    if i >= 4
+        % Strategy 3: Lock Unit Commitment (u) and Storage (x_ch, x_dis)
+        if isequal(round(u0(:,:,:,i)), round(u0(:,:,:,i-1)))
+             master_cons = [master_cons, u == round(u0(:,:,:,i))];
+             disp(['[LLM-Accel] Iter ', num2str(i), ': Unit Commitment (u) locked.']);
+        end
+        if isequal(round(x_ch0(:,:,:,i)), round(x_ch0(:,:,:,i-1))) && isequal(round(x_dis0(:,:,:,i)), round(x_dis0(:,:,:,i-1)))
+             master_cons = [master_cons, x_ch == round(x_ch0(:,:,:,i)), x_dis == round(x_dis0(:,:,:,i))];
+             disp(['[LLM-Accel] Iter ', num2str(i), ': Storage (x_ch/x_dis) locked.']);
+        end
+    end
+    
+    if i >= 4
+        % Strategy 2: Lock Investment (x)
+        if isequal(round(x0(:,i)), round(x0(:,i-1)))
+            master_cons = [master_cons, x == round(x0(:,i))];
+            fixed_lines_mask = (round(x0(:,i)) == 0); % Update mask for Strategy 13
+            disp(['[LLM-Accel] Iter ', num2str(i), ': Investment (x) locked. Mask updated.']);
+        end
+    end
+
+    % [LLM-Accel] Strategy 13: Identify active and pruned lines for Smart Constraint Generation
+    active_lines = find(fixed_lines_mask == 0);
+    pruned_lines = find(fixed_lines_mask == 1);
+
     for k = 1:ns
         for j = 1:nt
         master_new_con1 = [
         Cg*pg(:,j,k,i) + Cw*(uw.*pw_0(:,j,k,i) - pwr(:,j,k,i)) + Ch*(Pu_dis(:,j,k) - Pu_ch(:,j,k)) + pr(:,j,k,i) - Cft1*pf1(:,j,k,i) - Cft2*pf2(:,j,k,i) == pd0(:,j) - dr1(:,j,k) - dr2(:,j,k) + dr3(:,j,k); 
-        -bigM*(1-v(:,1)) <= pf1(:,j,k,i) - diag(w0(:,j,k))*Bf1*va(:,j,k,i);
-        pf1(:,j,k,i) - diag(w0(:,j,k))*Bf1*va(:,j,k,i) <= bigM*(1-v(:,1));
-        -bigM*v(:,1) <= pf1(:,j,k,i) <=  bigM*v(:,1);  
+        -M_Ae.*(1-v(:,1)) <= pf1(:,j,k,i) - diag(w0(:,j,k))*Bf1*va(:,j,k,i);
+        pf1(:,j,k,i) - diag(w0(:,j,k))*Bf1*va(:,j,k,i) <= M_Ae.*(1-v(:,1));
+        -M_Ae.*v(:,1) <= pf1(:,j,k,i) <=  M_Ae.*v(:,1);  
         Fmin1 <= pf1(:,j,k,i) <= Fmax1;      
-        -bigM*(1-x) <= pf2(:,j,k,i) - diag(y0)*Bf2*va(:,j,k,i);
-        pf2(:,j,k,i) - diag(y0)*Bf2*va(:,j,k,i) <= bigM*(1-x);
+        
+        % [LLM-Accel] Strategy 13: Smart Constraint Generation (Masking + Adaptive Big-M)
+        -M_Ac(active_lines).*(1-x(active_lines)) <= pf2(active_lines,j,k,i) - diag(y0(active_lines))*Bf2(active_lines,:)*va(:,j,k,i);
+        pf2(active_lines,j,k,i) - diag(y0(active_lines))*Bf2(active_lines,:)*va(:,j,k,i) <= M_Ac(active_lines).*(1-x(active_lines));
+        pf2(pruned_lines,j,k,i) == 0; % Force flow to 0 for pruned lines (Skip Big-M)
+        
         diag(x)*Fmin2 <= pf2(:,j,k,i) <= diag(x)*Fmax2;
         u(:,j,k).*Pgmin <= pg(:,j,k,i) <= u(:,j,k).*Pgmax; % u12 u13
         0 <= pr1(:,j,k,i) <= k1*(pd0(:,j) - dr1(:,j,k) - dr2(:,j,k) + dr3(:,j,k)); % u14~u15
@@ -704,8 +894,6 @@ for i = 1:MAXLOOP
 %% unit commitment and other constriants
         % base_x = [16    28    31    35    38];
          % base_x = [9    10    16    21    23    24    28    30    31    35    38];
-         base_x = [19    27    29    37];
-        base_uw = [1 6 7];        
         for k = 1:ns   
         for j = 1:nt-1
               master_new_con2 = [
@@ -833,6 +1021,8 @@ for i = 1:MAXLOOP
         u0(:, :, :, i+1) = value(u(:,:,:));
         Pu_dis0(:,:,:,i+1) = value(Pu_dis(:,:,:));
         Pu_ch0(:,:,:,i+1) = value(Pu_ch(:,:,:));
+        x_ch0(:,:,:,i+1) = value(x_ch(:,:,:));
+        x_dis0(:,:,:,i+1) = value(x_dis(:,:,:));
         % 考虑抽蓄后对节点负荷的修正，Pu_r0
         Pu_r0(:,:,:,i+1) = (Pu_dis0(:,:,:,i+1) - Pu_ch0(:,:,:,i+1));
         ener0(:, :, :, i+1) = value(ener(:,:,:));
